@@ -20,7 +20,7 @@ def get_tuition_details(student_id: str, db: Session = Depends(get_db)):
     Student Name    : {student.name}
     ID Number       : {student.id_number}
     Tuition Status  : {tuition.status}
-    Amount Due      : ₹{tuition.amount_due}
+    Amount Due      : ${tuition.amount_due}
     """
     return response.strip()
 

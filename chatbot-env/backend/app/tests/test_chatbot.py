@@ -45,7 +45,7 @@ def test_student_info_includes_attendance(client, student):
 # --- each role gets answers ------------------------------------------------
 
 def test_student_questions(client, student):
-    assert "Tuition Status" in ask(client, student, "Show my tuition balance")
+    assert "Amount Due" in ask(client, student, "Show my tuition balance")
     assert "Issue Date" in ask(client, student, "When was my ID card issued?")
     assert "Event" in ask(client, student, "Show the academic calendar")
     assert "Campus Police" in ask(client, student, "emergency contacts please")

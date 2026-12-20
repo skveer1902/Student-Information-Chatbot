@@ -33,10 +33,11 @@ function App() {
     setMessages(newMessages);
 
     try {
-      const res = await axios.post("http://127.0.0.1:8000/chat", {
-        user_id: userId,
-        message: text,
-      });
+      const res = await axios.post(
+        "http://127.0.0.1:8000/chat",
+        { message: text },
+        { headers: { Authorization: `Bearer ${sessionStorage.getItem("token")}` } }
+      );
 
       let reply =
         res.data.response ||
@@ -56,7 +57,11 @@ function App() {
   const handleLogout = async () => {
     try {
       if (userId) {
-        await axios.post("http://127.0.0.1:8000/logout", { user_id: userId });
+        await axios.post(
+          "http://127.0.0.1:8000/logout",
+          {},
+          { headers: { Authorization: `Bearer ${sessionStorage.getItem("token")}` } }
+        );
       }
     } catch (error) {
       console.error("Logout error:", error);

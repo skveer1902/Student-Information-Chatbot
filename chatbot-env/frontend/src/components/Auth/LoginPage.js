@@ -23,6 +23,7 @@ function LoginPage({ onLogin }) {
       if (res.data.status === "success") {
         sessionStorage.setItem("user_id", res.data.user_id);
         sessionStorage.setItem("user_role", res.data.role);
+        sessionStorage.setItem("token", res.data.token);
         onLogin();
       }
     } catch (error) {

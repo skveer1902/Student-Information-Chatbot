@@ -12,6 +12,7 @@ class Student(Base):
     emergency_contact = Column(String(100), nullable=True)
     personal_address = Column(String(200), nullable=True)
     password = Column(String(100), nullable=False)
+    attendance = Column(Float, nullable=True)
 
 class Tuition(Base):
     __tablename__ = "tuition"

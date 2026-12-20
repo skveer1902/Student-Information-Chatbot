@@ -1,24 +1,27 @@
+import os
+
+from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from dotenv import load_dotenv
-import os
 
 load_dotenv()
 
-# Read environment variables
-DB_USER = os.getenv("MYSQL_USER")
-DB_PASSWORD = os.getenv("MYSQL_PASSWORD")
-DB_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")  
-DB_PORT = os.getenv("MYSQL_PORT", "3306")
-DB_NAME = os.getenv("MYSQL_DB")
+# DATABASE_URL wins if set (e.g. sqlite:///./chatbot.db for local runs and tests).
+# Otherwise build the MySQL URL from the MYSQL_* variables.
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    DATABASE_URL = "mysql+mysqlconnector://{u}:{p}@{h}:{port}/{db}".format(
+        u=os.getenv("MYSQL_USER"),
+        p=os.getenv("MYSQL_PASSWORD"),
+        h=os.getenv("MYSQL_HOST", "127.0.0.1"),
+        port=os.getenv("MYSQL_PORT", "3306"),
+        db=os.getenv("MYSQL_DB"),
+    )
 
-MYSQL_URL = f"mysql+mysqlconnector://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-
-print(f"Connecting to DB using: {MYSQL_URL}")
-
-# Create engine and session
-engine = create_engine(MYSQL_URL)
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
 
 def get_db():
     db = SessionLocal()

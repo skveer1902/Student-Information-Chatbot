@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from database import get_db
+from auth import guard
 from models import Student, Tuition, IDCard, AcademicCalendar
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(guard("student"))])
 
 @router.get("/get_student_info/{student_id}")
 def get_student_info(student_id: str, db: Session = Depends(get_db)):

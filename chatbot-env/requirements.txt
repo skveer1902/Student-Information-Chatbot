@@ -1,7 +1,9 @@
-fastapi==0.110.2
-uvicorn[standard]==0.29.0
-sqlalchemy==2.0.29
-python-dotenv==1.0.1
-openai==1.30.3
-mysql-connector-python==8.4.0
-pydantic==2.7.0
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29
+sqlalchemy>=2.0.29
+python-dotenv>=1.0.1
+openai>=1.30.3
+httpx>=0.27
+mysql-connector-python>=8.4.0
+pydantic>=2.7.0
+pytest>=8

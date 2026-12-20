@@ -24,7 +24,9 @@ function ProfileCard({ onClose }) {
           throw new Error("Invalid role");
         }
 
-        const res = await axios.get(`http://127.0.0.1:8000${endpoint}`);
+        const res = await axios.get(`http://127.0.0.1:8000${endpoint}`, {
+          headers: { Authorization: `Bearer ${sessionStorage.getItem("token")}` },
+        });
         setProfile(res.data);
       } catch (error) {
         console.error("Failed to fetch profile info:", error);

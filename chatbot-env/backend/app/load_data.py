@@ -1,0 +1,60 @@
+"""Create the tables and load the sample CSVs from /data.
+
+Usage (from backend/app):
+    python load_data.py              # uses DATABASE_URL or the MYSQL_* settings
+"""
+
+import csv
+import os
+
+from database import SessionLocal, engine
+from models import Admin, AcademicCalendar, Base, Faculty, IDCard, Student, Tuition
+
+DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "data")
+
+FILES = [
+    ("students.csv", Student),
+    ("tuition.csv", Tuition),
+    ("id_card.csv", IDCard),
+    ("calendar.csv", AcademicCalendar),
+    ("faculty.csv", Faculty),
+    ("university_admins.csv", Admin),
+]
+
+NUMERIC = {"gpa", "amount_due", "attendance", "id"}
+
+
+def read_csv(path):
+    with open(path, encoding="utf-8-sig") as f:
+        sample = f.readline()
+        f.seek(0)
+        delimiter = ";" if sample.count(";") > sample.count(",") else ","
+        for row in csv.DictReader(f, delimiter=delimiter):
+            clean = {}
+            for key, value in row.items():
+                key = key.strip().lower()
+                value = value.strip() if value is not None else None
+                if key in NUMERIC and value:
+                    value = int(value) if key == "id" else float(value)
+                clean[key] = value or None
+            yield clean
+
+
+def load(data_dir: str = DATA_DIR) -> dict:
+    Base.metadata.create_all(bind=engine)
+    counts = {}
+    with SessionLocal() as db:
+        for filename, model in FILES:
+            columns = {c.name for c in model.__table__.columns}
+            db.query(model).delete()
+            rows = [model(**{k: v for k, v in r.items() if k in columns})
+                    for r in read_csv(os.path.join(data_dir, filename))]
+            db.add_all(rows)
+            counts[model.__tablename__] = len(rows)
+        db.commit()
+    return counts
+
+
+if __name__ == "__main__":
+    for table, n in load().items():
+        print(f"{table}: {n} rows")

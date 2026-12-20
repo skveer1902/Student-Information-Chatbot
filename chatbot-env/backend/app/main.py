@@ -1,194 +1,226 @@
 import os
 import re
-import traceback
-from typing import Dict
+import logging
+from contextlib import asynccontextmanager
+from typing import Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from openai import OpenAI
-from sqlalchemy import text
-from database import engine, get_db
-from dotenv import load_dotenv
 import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import text
 
-# Routers
+from auth import create_session, current_user, end_session, _token_from_header
+from database import engine
 from routers import student, faculty, admin
 
-# Load environment variables
 load_dotenv()
+log = logging.getLogger("chatbot")
 
-# Initialize FastAPI app
-app = FastAPI()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")
 
-# Allow CORS
+# ---------------------------------------------------------------------------
+# Endpoints the model may choose, per role. "{self}" is filled with the
+# logged-in user's id; "{student_id}" is any student id. The model's answer
+# must match one of these patterns before anything is called, and the route
+# itself re-checks role and ownership (see auth.py).
+# ---------------------------------------------------------------------------
+ENDPOINTS: Dict[str, List[str]] = {
+    "student": [
+        "/get_student_info/{self}",
+        "/get_tuition_details/{self}",
+        "/get_id_card/{self}",
+        "/get_academic_calendar",
+        "/get_job_postings",
+        "/get_emergency_contacts",
+    ],
+    "faculty": [
+        "/faculty/get_student_info/{student_id}",
+        "/faculty/get_student_attendance/{student_id}",
+        "/faculty/get_student_academic_records/{student_id}",
+        "/faculty/get_info/{self}",
+        "/faculty/get_calendar",
+    ],
+    "admin": [
+        "/admin/get_student_info/{student_id}",
+        "/admin/get_tuition_details/{student_id}",
+        "/admin/get_id_card/{student_id}",
+        "/admin/get_student_attendance/{student_id}",
+        "/admin/get_info/{self}",
+        "/admin/get_calendar_events",
+    ],
+}
+
+_ID = r"[A-Za-z0-9_-]{1,50}"
+
+
+def allowed_patterns(role: str, user_id: str) -> List[re.Pattern]:
+    out = []
+    for ep in ENDPOINTS[role]:
+        rx = re.escape(ep).replace(re.escape("{self}"), re.escape(user_id))
+        rx = rx.replace(re.escape("{student_id}"), _ID)
+        out.append(re.compile(rf"^{rx}$"))
+    return out
+
+
+def system_prompt(role: str, user_id: str) -> str:
+    lines = "\n".join(f"- {ep.replace('{self}', user_id)}" for ep in ENDPOINTS[role])
+    return (
+        f"You assist a university {role} (id {user_id}).\n"
+        "Pick the single endpoint that answers the user's question and reply with exactly one line:\n"
+        "CALL API: /endpoint\n"
+        "Replace {student_id} with the student id the user mentions. "
+        "If no endpoint fits, reply: NONE\n\n"
+        f"Endpoints:\n{lines}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared clients (created once, reused by every request)
+# ---------------------------------------------------------------------------
+_llm = None
+_internal: Optional[httpx.AsyncClient] = None
+
+
+def get_llm():
+    """Async OpenAI client, created lazily so the app starts without a key."""
+    global _llm
+    if _llm is None:
+        from openai import AsyncOpenAI
+
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not set.")
+        _llm = AsyncOpenAI(api_key=api_key)
+    return _llm
+
+
+def set_llm(client) -> None:
+    """Swap in another client (used by tests and the load test)."""
+    global _llm
+    _llm = client
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _internal
+    # In-process calls to our own routes: no network hop, no hard-coded port.
+    _internal = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app")
+    yield
+    await _internal.aclose()
+
+
+app = FastAPI(title="Student Information Chatbot", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(","),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Include routers
 app.include_router(student.router)
 app.include_router(faculty.router)
 app.include_router(admin.router)
 
-# OpenAI client
-openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-# In-memory user sessions
-user_context: Dict[str, Dict[str, str]] = {}
-
-# Request Models
 class LoginRequest(BaseModel):
     role: str
     user_id: str
     password: str
 
+
 class ChatRequest(BaseModel):
-    user_id: str
     message: str
+    user_id: Optional[str] = None  # kept for older clients; identity comes from the token
+
+
+LOGIN_TABLES = {
+    "student": ("students", "id_number"),
+    "faculty": ("faculty", "faculty_id"),
+    "admin": ("university_admins", "admin_id"),
+}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
 
 @app.post("/login")
 def login(req: LoginRequest):
     role = req.role.lower()
     user_id = req.user_id.strip()
-    password = req.password.strip()
-
-    table_map = {
-        "student": ("students", "id_number"),
-        "faculty": ("faculty", "faculty_id"),
-        "admin": ("university_admins", "admin_id"),
-    }
-
-    if role not in table_map:
+    if role not in LOGIN_TABLES:
         raise HTTPException(status_code=400, detail="Invalid role selected.")
+    table, id_col = LOGIN_TABLES[role]  # fixed names from the map above, never user input
 
-    table_name, id_column = table_map[role]
-
-    try:
-        with engine.connect() as conn:
-            result = conn.execute(
-                text(f"""
-                    SELECT * FROM {table_name}
-                    WHERE {id_column} = :id AND password = :password
-                """),
-                {"id": user_id, "password": password}
-            )
-            user = result.first()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
+    with engine.connect() as conn:
+        user = conn.execute(
+            text(f"SELECT 1 FROM {table} WHERE {id_col} = :id AND password = :pw"),
+            {"id": user_id, "pw": req.password.strip()},
+        ).first()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid ID or password.")
-
-    user_context[user_id] = {
-        "role": role,
-        "id": user_id,
-        "verified": True
-    }
 
     return {
         "status": "success",
         "message": f"{role.title()} {user_id} successfully logged in.",
         "role": role,
-        "user_id": user_id
+        "user_id": user_id,
+        "token": create_session(role, user_id),
     }
 
+
 @app.post("/logout")
-async def logout():
-    return JSONResponse(content={"message": "Successfully logged out."})
+def logout(authorization: Optional[str] = Header(default=None)):
+    end_session(_token_from_header(authorization))
+    return {"message": "Successfully logged out."}
+
 
 @app.post("/chat")
-async def chat(req: ChatRequest):
-    sid = req.user_id
+async def chat(req: ChatRequest, authorization: Optional[str] = Header(default=None)):
+    user = current_user(authorization)
+    role, user_id = user["role"], user["id"]
     msg = req.message.strip()
-
-    if sid not in user_context or not user_context[sid].get("verified"):
-        return {"response": "🔒 You must log in first."}
-
-    context = user_context[sid]
-    role = context["role"]
-    identifier = context["id"]
-
-    if role == "student":
-        system_prompt = f"""
-        You assist a student.
-        Only respond with one line: CALL API: /endpoint
-
-        Endpoints:
-        - /get_student_info/{identifier}
-        - /get_tuition_details/{identifier}
-        - /get_id_card/{identifier}
-        - /get_academic_calendar
-        - /get_job_postings
-        - /get_emergency_contacts
-        """
-
-    elif role == "faculty":
-        system_prompt = f"""
-        You assist a faculty member.
-        Only respond with one line: CALL API: /endpoint
-
-        Endpoints:
-        - /faculty/get_student_info/{{student_id}}
-        - /faculty/get_student_attendance/{{student_id}}
-        - /faculty/get_academic_record/{{student_id}}
-        - /faculty/get_info/{identifier}
-        - /faculty/get_calendar
-        """
-
-    elif role == "admin":
-        system_prompt = f"""
-        You assist an admin user.
-        Only respond with one line: CALL API: /endpoint
-
-        Endpoints:
-        - /admin/get_student_info/{{student_id}}
-        - /admin/get_tuition_details/{{student_id}}
-        - /admin/get_id_card/{{student_id}}
-        - /admin/get_student_attendance/{{student_id}}
-        - /admin/get_info/{identifier}
-        - /admin/get_calendar_events
-        """
-
-    else:
-        system_prompt = "Invalid role."
+    if not msg:
+        return {"response": "Please type a question."}
 
     try:
-        response = openai_client.chat.completions.create(
-            model="gpt-4o",
+        completion = await get_llm().chat.completions.create(
+            model=OPENAI_MODEL,
             messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": msg}
-            ]
+                {"role": "system", "content": system_prompt(role, user_id)},
+                {"role": "user", "content": msg[:1000]},
+            ],
+            temperature=0,
+            max_tokens=50,
         )
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("LLM call failed")
+        return {"response": "⚠️ The assistant is busy right now. Please try again."}
 
-        raw_reply = response.choices[0].message.content.strip()
+    reply = (completion.choices[0].message.content or "").strip()
+    if not reply.startswith("CALL API:"):
+        return {"response": "Sorry, I can't help with that. Try asking about your info, tuition, ID card, or the calendar."}
 
-        if not raw_reply.startswith("CALL API:"):
-            return {"response": f"⚠️ Invalid output from GPT. Full reply:\n\n{raw_reply}"}
+    path = reply[len("CALL API:"):].strip()
+    if not any(p.match(path) for p in allowed_patterns(role, user_id)):
+        return {"response": "🔒 That information isn't available to your account."}
 
-        api_path = raw_reply.replace("CALL API:", "").strip()
+    api_response = await _internal.get(path, headers={"Authorization": authorization})
+    if api_response.status_code == 404:
+        return {"response": "I couldn't find that record."}
+    if api_response.status_code in (401, 403):
+        return {"response": "🔒 That information isn't available to your account."}
+    if api_response.status_code != 200:
+        return {"response": "⚠️ Could not fetch the information. Please try again."}
 
-        async with httpx.AsyncClient(base_url="http://localhost:8000") as async_client:
-            api_response = await async_client.get(api_path)
-
-        if api_response.status_code != 200:
-            return {"response": "⚠️ Could not fetch the information. Please try again."}
-
-        data = api_response.json()
-
-        if isinstance(data, dict):
-            formatted = "\n".join(f"{k.replace('_', ' ').title()}: {v}" for k, v in data.items())
-        else:
-            formatted = str(data)
-
-        return {"response": formatted}
-
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    data = api_response.json()
+    if isinstance(data, dict):
+        data = "\n".join(f"{k.replace('_', ' ').title()}: {v}" for k, v in data.items())
+    return {"response": str(data)}

@@ -21,7 +21,7 @@ FILES = [
     ("university_admins.csv", Admin),
 ]
 
-NUMERIC = {"gpa", "amount_due", "attendance", "id"}
+NUMERIC = {"gpa", "amount_due", "attendance"}
 
 
 def read_csv(path):
@@ -35,7 +35,7 @@ def read_csv(path):
                 key = key.strip().lower()
                 value = value.strip() if value is not None else None
                 if key in NUMERIC and value:
-                    value = int(value) if key == "id" else float(value)
+                    value = float(value)
                 clean[key] = value or None
             yield clean
 
@@ -46,6 +46,8 @@ def load(data_dir: str = DATA_DIR) -> dict:
     with SessionLocal() as db:
         for filename, model in FILES:
             columns = {c.name for c in model.__table__.columns}
+            if model is AcademicCalendar:
+                columns.discard("id")  # CSV ids are text ("ID0001"); the table auto-numbers
             db.query(model).delete()
             rows = [model(**{k: v for k, v in r.items() if k in columns})
                     for r in read_csv(os.path.join(data_dir, filename))]

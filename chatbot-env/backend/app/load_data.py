@@ -36,7 +36,7 @@ def read_csv(path):
                 value = value.strip() if value is not None else None
                 if key in NUMERIC and value:
                     value = float(value)
-                clean[key] = value or None
+                clean[key] = None if value == "" else value
             yield clean
 
 

@@ -49,10 +49,21 @@ def load(data_dir: str = DATA_DIR) -> dict:
             if model is AcademicCalendar:
                 columns.discard("id")  # CSV ids are text ("ID0001"); the table auto-numbers
             db.query(model).delete()
-            rows = [model(**{k: v for k, v in r.items() if k in columns})
-                    for r in read_csv(os.path.join(data_dir, filename))]
+            unique = [c.name for c in model.__table__.columns if c.unique or c.primary_key]
+            seen = {name: set() for name in unique}
+            rows, skipped = [], 0
+            for r in read_csv(os.path.join(data_dir, filename)):
+                values = {k: v for k, v in r.items() if k in columns}
+                if any(values.get(n) is not None and values.get(n) in seen[n] for n in unique):
+                    skipped += 1  # sample data has a few duplicate emails; keep the first
+                    continue
+                for n in unique:
+                    seen[n].add(values.get(n))
+                rows.append(model(**values))
             db.add_all(rows)
             counts[model.__tablename__] = len(rows)
+            if skipped:
+                print(f"{filename}: skipped {skipped} duplicate row(s)")
         db.commit()
     return counts
 
